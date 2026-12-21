@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use Bool, eqb, ℕ
+
+-- Rectangular CSV schema invariant: row_arity == header_arity.
+abbrev pub matching_row_arity : ℕ → ℕ → Bool
+matching_row_arity row_arity header_arity = eqb row_arity header_arity

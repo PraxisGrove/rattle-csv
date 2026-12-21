@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""rattle-csv: RFC 4180 CSV/TSV parser, header-indexed table reader, and escape-safe writer for Rattle."""
+
+module(
+    name = "rattle_csv",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

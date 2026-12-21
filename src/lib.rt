@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-csv`: RFC 4180 CSV & TSV parser, header-indexed `CsvTable`, and escape-safe `CsvWriter` for Rattle.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CsvError {
+    UnclosedQuote { record_index: usize },
+    UnexpectedQuoteInUnquotedField { record_index: usize },
+    TrailingCharactersAfterQuote { record_index: usize },
+    InconsistentColumnCount {
+        record_index: usize,
+        expected: usize,
+        actual: usize,
+    },
+    InvalidUtf8,
+}
+
+pub fn parse_delimited(input: &str, delimiter: u8) -> Result<Vec<Vec<String>>, CsvError> {
+    let bytes = input.as_bytes();
+    let mut records: Vec<Vec<String>> = Vec::new();
+    let mut current_row: Vec<String> = Vec::new();
+    let mut field_buf: Vec<u8> = Vec::new();
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        FieldStart,
+        Unquoted,
+        InQuotes,
+        AfterQuote,
+    }
+
+    let mut state = State::FieldStart;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match state {
+            State::FieldStart => {
+                if b == b'"' {
+                    state = State::InQuotes;
+                } else if b == delimiter {
+                    current_row.push(String::new());
+                } else if b == b'\r' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                        i += 1;
+                    }
+                    if !current_row.is_empty() || i + 1 < bytes.len() {
+                        current_row.push(String::new());
+                        records.push(core::mem::take(&mut current_row));
+                    }
+                } else if b == b'\n' {
+                    if !current_row.is_empty() || i + 1 < bytes.len() {
+                        current_row.push(String::new());
+                        records.push(core::mem::take(&mut current_row));
+                    }
+                } else {
+                    field_buf.push(b);
+                    state = State::Unquoted;
+                }
+            }
+            State::Unquoted => {
+                if b == b'"' {
+                    return Err(CsvError::UnexpectedQuoteInUnquotedField {
+                        record_index: records.len(),
+                    });
+                } else if b == delimiter {
+                    let s = String::from_utf8(core::mem::take(&mut field_buf))
+                        .map_err(|_| CsvError::InvalidUtf8)?;
+                    current_row.push(s);
+                    state = State::FieldStart;
+                } else if b == b'\r' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                        i += 1;
+                    }
+                    let s = String::from_utf8(core::mem::take(&mut field_buf))
+                        .map_err(|_| CsvError::InvalidUtf8)?;
+                    current_row.push(s);
+                    records.push(core::mem::take(&mut current_row));
+                    state = State::FieldStart;
+                } else if b == b'\n' {
+                    let s = String::from_utf8(core::mem::take(&mut field_buf))
+                        .map_err(|_| CsvError::InvalidUtf8)?;
+                    current_row.push(s);
+                    records.push(core::mem::take(&mut current_row));
+                    state = State::FieldStart;
+                } else {
+                    field_buf.push(b);
+                }
+            }
+            State::InQuotes => {
+                if b == b'"' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        field_buf.push(b'"');
+                        i += 1;
+                    } else {
+                        state = State::AfterQuote;
+                    }
+                } else {
+                    field_buf.push(b);
+                }
+            }
+            State::AfterQuote => {
+                if b == delimiter {
+                    let s = String::from_utf8(core::mem::take(&mut field_buf))
+                        .map_err(|_| CsvError::InvalidUtf8)?;
+                    current_row.push(s);
+                    state = State::FieldStart;
+                } else if b == b'\r' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                        i += 1;
+                    }
+                    let s = String::from_utf8(core::mem::take(&mut field_buf))
+                        .map_err(|_| CsvError::InvalidUtf8)?;
+                    current_row.push(s);
+                    records.push(core::mem::take(&mut current_row));
+                    state = State::FieldStart;
+                } else if b == b'\n' {
+                    let s = String::from_utf8(core::mem::take(&mut field_buf))
+                        .map_err(|_| CsvError::InvalidUtf8)?;
+                    current_row.push(s);
+                    records.push(core::mem::take(&mut current_row));
+                    state = State::FieldStart;
+                } else {
+                    return Err(CsvError::TrailingCharactersAfterQuote {
+                        record_index: records.len(),
+                    });
+                }
+            }
+        }
+        i += 1;
+    }
+
+    match state {
+        State::InQuotes => {
+            return Err(CsvError::UnclosedQuote {
+                record_index: records.len(),
+            });
+        }
+        State::Unquoted | State::AfterQuote => {
+            let s = String::from_utf8(field_buf).map_err(|_| CsvError::InvalidUtf8)?;
+            current_row.push(s);
+            records.push(current_row);
+        }
+        State::FieldStart => {
+            if !current_row.is_empty() {
+                current_row.push(String::new());
+                records.push(current_row);
+            }
+        }
+    }
+
+    Ok(records)
+}
+
+pub fn parse_csv(input: &str) -> Result<Vec<Vec<String>>, CsvError> {
+    parse_delimited(input, b',')
+}
+
+pub fn parse_tsv(input: &str) -> Result<Vec<Vec<String>>, CsvError> {
+    parse_delimited(input, b'\t')
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CsvTable {
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
+impl CsvTable {
+    pub fn parse_with_headers(input: &str, delimiter: u8) -> Result<CsvTable, CsvError> {
+        let mut all = parse_delimited(input, delimiter)?;
+        if all.is_empty() {
+            return Ok(CsvTable {
+                headers: Vec::new(),
+                rows: Vec::new(),
+            });
+        }
+        let headers = all.remove(0);
+        let expected = headers.len();
+        for (idx, row) in all.iter().enumerate() {
+            if row.len() != expected {
+                return Err(CsvError::InconsistentColumnCount {
+                    record_index: idx + 1,
+                    expected,
+                    actual: row.len(),
+                });
+            }
+        }
+        Ok(CsvTable { headers, rows: all })
+    }
+
+    pub fn column_index(&self, name: &str) -> Option<usize> {
+        self.headers.iter().position(|h| h == name)
+    }
+
+    pub fn get(&self, row_idx: usize, column_name: &str) -> Option<&str> {
+        let col = self.column_index(column_name)?;
+        self.rows.get(row_idx)?.get(col).map(|s| s.as_str())
+    }
+}
+
+pub struct CsvWriter {
+    delimiter: u8,
+    sanitize_formulas: bool,
+    buf: String,
+}
+
+impl CsvWriter {
+    pub fn new() -> CsvWriter {
+        CsvWriter {
+            delimiter: b',',
+            sanitize_formulas: false,
+            buf: String::new(),
+        }
+    }
+
+    pub fn with_options(delimiter: u8, sanitize_formulas: bool) -> CsvWriter {
+        CsvWriter {
+            delimiter,
+            sanitize_formulas,
+            buf: String::new(),
+        }
+    }
+
+    pub fn write_record(&mut self, fields: &[&str]) {
+        let delim_ch = self.delimiter as char;
+        for (idx, &raw) in fields.iter().enumerate() {
+            if idx > 0 {
+                self.buf.push(delim_ch);
+            }
+            let needs_formula_guard = self.sanitize_formulas
+                && raw
+                    .bytes()
+                    .next()
+                    .map(|b| matches!(b, b'=' | b'+' | b'-' | b'@'))
+                    .unwrap_or(false);
+
+            let needs_quotes = needs_formula_guard
+                || raw.bytes().any(|b| {
+                    b == self.delimiter || b == b'"' || b == b'\n' || b == b'\r'
+                })
+                || raw.starts_with(' ')
+                || raw.ends_with(' ');
+
+            if needs_quotes {
+                self.buf.push('"');
+                if needs_formula_guard {
+                    self.buf.push('\'');
+                }
+                for ch in raw.chars() {
+                    if ch == '"' {
+                        self.buf.push_str("\"\"");
+                    } else {
+                        self.buf.push(ch);
+                    }
+                }
+                self.buf.push('"');
+            } else {
+                self.buf.push_str(raw);
+            }
+        }
+        self.buf.push('\n');
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.buf
+    }
+
+    pub fn into_string(self) -> String {
+        self.buf
+    }
+}
+
+impl Default for CsvWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc4180_multiline_quotes_headers_and_formula_guard() {
+        let mut w = CsvWriter::new();
+        w.write_record(&["id", "note", "amount"]);
+        w.write_record(&["1", "hello, \"world\"\nline 2", "1050"]);
+        w.write_record(&["2", "plain", ""]);
+
+        let csv_text = w.into_string();
+        let tbl = CsvTable::parse_with_headers(&csv_text, b',').unwrap();
+        assert_eq!(tbl.rows.len(), 2);
+        assert_eq!(tbl.get(0, "note"), Some("hello, \"world\"\nline 2"));
+        assert_eq!(tbl.get(0, "amount"), Some("1050"));
+        assert_eq!(tbl.get(1, "amount"), Some(""));
+
+        let mut safe_w = CsvWriter::with_options(b',', true);
+        safe_w.write_record(&["=CMD|' /C calc'!A0", "ok"]);
+        assert_eq!(safe_w.as_str(), "\"'=CMD|' /C calc'!A0\",ok\n");
+    }
+}
